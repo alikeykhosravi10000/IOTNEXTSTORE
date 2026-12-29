@@ -221,7 +221,7 @@ export default function MyOrderDetailPage() {
       const response = await fetch(
         `/api/orders/${encodeURIComponent(order.id)}/cancel`,
         {
-          method: "PATCH",
+          method: "POST",
           credentials: "same-origin",
           cache: "no-store",
           headers: {
