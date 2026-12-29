@@ -90,6 +90,87 @@ export function extractRefreshCookie(
   };
 }
 
+export type RefreshedSession = {
+  accessToken: string;
+  refreshToken: string;
+  maxAge: number;
+};
+
+export type RefreshResult =
+  | { status: "ok"; session: RefreshedSession }
+  // The refresh token is definitely not usable: the session is over
+  | { status: "invalid" }
+  // Temporary problem: the session must be kept
+  | { status: "unavailable"; httpStatus: number };
+
+export async function refreshSession(
+  refreshToken: string,
+): Promise<RefreshResult> {
+  try {
+    const response = await fetch(`${API_BASE}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: WEB_ORIGIN,
+        Cookie: `iotnext_refresh=${refreshToken}`,
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (response.status === 401) {
+      return { status: "invalid" };
+    }
+
+    if (!response.ok) {
+      return {
+        status: "unavailable",
+        httpStatus: response.status === 429 ? 429 : 503,
+      };
+    }
+
+    const data = await readJson(response);
+    const accessToken = readObject(data).accessToken;
+    const refresh = extractRefreshCookie(response.headers);
+
+    if (typeof accessToken !== "string" || !refresh) {
+      return { status: "unavailable", httpStatus: 502 };
+    }
+
+    return {
+      status: "ok",
+      session: {
+        accessToken,
+        refreshToken: refresh.value,
+        maxAge: refresh.maxAge,
+      },
+    };
+  } catch {
+    return { status: "unavailable", httpStatus: 502 };
+  }
+}
+
+export function sessionExpiredResponse(): NextResponse {
+  const response = NextResponse.json(
+    { message: "نشست شما منقضی شده است؛ دوباره وارد شوید." },
+    { status: 401 },
+  );
+
+  clearAuthCookies(response);
+  return response;
+}
+
+export function sessionUnavailableResponse(
+  status: number,
+): NextResponse {
+  return NextResponse.json(
+    {
+      message:
+        "ارتباط با سرور موقتاً برقرار نشد؛ کمی بعد دوباره تلاش کنید.",
+    },
+    { status },
+  );
+}
+
 export function setAuthCookies(
   response: NextResponse,
   accessToken: string,
@@ -103,7 +184,8 @@ export function setAuthCookies(
     secure,
     sameSite: "strict",
     path: "/",
-    maxAge: 60 * 10,
+    // Shorter than the 10 minute token, so it is refreshed before it expires
+    maxAge: 60 * 9,
   });
 
   response.cookies.set("iotnext_refresh", refreshToken, {
@@ -137,11 +219,11 @@ export function clearAuthCookies(
   });
 
   // پاک‌سازی کوکی قدیمی با مسیر قبلی
-  response.cookies.set("iotnext_refresh", "", {
-    httpOnly: true,
-    secure,
-    sameSite: "strict",
-    path: "/api/auth",
-    maxAge: 0,
-  });
+  // cookies.set() keeps one cookie per name, so this one is appended
+  // separately, after all cookies.set() calls.
+  response.headers.append(
+    "Set-Cookie",
+    "iotnext_refresh=; Path=/api/auth; Max-Age=0; HttpOnly; SameSite=Strict" +
+      (secure ? "; Secure" : ""),
+  );
 }
