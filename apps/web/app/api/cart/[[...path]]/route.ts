@@ -1,14 +1,5 @@
-﻿
 import { NextRequest, NextResponse } from "next/server";
-import {
-  API_BASE,
-  WEB_ORIGIN,
-  extractRefreshCookie,
-  readJson,
-  readObject,
-  setAuthCookies,
-  clearAuthCookies,
-} from "@/lib/server-auth";
+import { API_BASE, WEB_ORIGIN } from "@/lib/server-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,43 +7,6 @@ export const dynamic = "force-dynamic";
 type RouteContext = {
   params: Promise<{ path?: string[] }>;
 };
-
-type RefreshedSession = {
-  accessToken: string;
-  refreshToken: string;
-  maxAge: number;
-};
-
-async function refreshSession(
-  refreshToken: string,
-): Promise<RefreshedSession | null> {
-  const response = await fetch(`${API_BASE}/api/auth/refresh`, {
-    method: "POST",
-    headers: {
-      Origin: WEB_ORIGIN,
-      Cookie: `iotnext_refresh=${refreshToken}`,
-    },
-    cache: "no-store",
-  });
-
-  if (!response.ok) {
-    return null;
-  }
-
-  const data = await readJson(response);
-  const accessToken = readObject(data).accessToken;
-  const refresh = extractRefreshCookie(response.headers);
-
-  if (typeof accessToken !== "string" || !refresh) {
-    return null;
-  }
-
-  return {
-    accessToken,
-    refreshToken: refresh.value,
-    maxAge: refresh.maxAge,
-  };
-}
 
 async function sendCartRequest(
   request: NextRequest,
@@ -98,39 +52,17 @@ async function proxyCart(
     }
   }
 
-  let accessToken = request.cookies.get("iotnext_access")?.value;
-  const refreshToken = request.cookies.get("iotnext_refresh")?.value;
+  // proxy.ts has already renewed the session when that was needed
+  const accessToken = request.cookies.get("iotnext_access")?.value;
 
-  let refreshedSession: RefreshedSession | null = null;
+  if (!accessToken) {
+    return NextResponse.json(
+      { message: "Authentication required." },
+      { status: 401 },
+    );
+  }
 
   try {
-    // اگر Access Token وجود ندارد، ابتدا نشست را تمدید می‌کنیم.
-    if (!accessToken) {
-      if (!refreshToken) {
-        const response = NextResponse.json(
-          { message: "Authentication required." },
-          { status: 401 },
-        );
-
-        clearAuthCookies(response);
-        return response;
-      }
-
-      refreshedSession = await refreshSession(refreshToken);
-
-      if (!refreshedSession) {
-        const response = NextResponse.json(
-          { message: "نشست شما منقضی شده است. لطفاً دوباره وارد شوید." },
-          { status: 401 },
-        );
-
-        clearAuthCookies(response);
-        return response;
-      }
-
-      accessToken = refreshedSession.accessToken;
-    }
-
     const { path = [] } = await context.params;
 
     const apiPath = path
@@ -144,36 +76,13 @@ async function proxyCart(
       `${apiPath ? `/${apiPath}` : ""}` +
       request.nextUrl.search;
 
-    let upstream = await sendCartRequest(
+    const upstream = await sendCartRequest(
       request,
       targetUrl,
       accessToken,
     );
 
-    // اگر Access Token منقضی شده باشد، یک بار تمدید و تکرار می‌کنیم.
-    if (upstream.status === 401 && refreshToken && !refreshedSession) {
-      refreshedSession = await refreshSession(refreshToken);
-
-      if (refreshedSession) {
-        accessToken = refreshedSession.accessToken;
-
-        upstream = await sendCartRequest(
-          request,
-          targetUrl,
-          accessToken,
-        );
-      } else {
-        const response = NextResponse.json(
-          { message: "نشست شما منقضی شده است. لطفاً دوباره وارد شوید." },
-          { status: 401 },
-        );
-
-        clearAuthCookies(response);
-        return response;
-      }
-    }
-
-    const response = new NextResponse(upstream.body, {
+    return new NextResponse(upstream.body, {
       status: upstream.status,
       headers: {
         "Content-Type":
@@ -182,18 +91,6 @@ async function proxyCart(
         "Cache-Control": "no-store",
       },
     });
-
-    // کوکی‌های جدید را به مرورگر برمی‌گردانیم.
-    if (refreshedSession) {
-      setAuthCookies(
-        response,
-        refreshedSession.accessToken,
-        refreshedSession.refreshToken,
-        refreshedSession.maxAge,
-      );
-    }
-
-    return response;
   } catch {
     return NextResponse.json(
       { message: "ارتباط با سرور سبد خرید برقرار نشد." },
