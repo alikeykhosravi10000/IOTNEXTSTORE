@@ -1,43 +1,120 @@
 
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 
+import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AddCartItemDto } from './dto/add-cart-item.dto.js';
 import { UpdateCartItemDto } from './dto/update-cart-item.dto.js';
+
+const MAX_CART_ATTEMPTS = 3;
+
+const hasErrorCode = (error: unknown, code: string): boolean =>
+  (error as { code?: unknown } | null)?.code === code;
 
 @Injectable()
 export class CartsService {
   constructor(private readonly prisma: PrismaService) {}
 
   private async getActiveCart(userId: string) {
-    let cart = await this.prisma.cart.findFirst({
-      where: {
-        userId,
-        status: 'ACTIVE',
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-    });
-
-    if (!cart) {
-      cart = await this.prisma.cart.create({
-        data: {
+    for (let attempt = 1; ; attempt += 1) {
+      const cart = await this.prisma.cart.findFirst({
+        where: {
           userId,
           status: 'ACTIVE',
         },
+        orderBy: {
+          createdAt: 'desc',
+        },
       });
-    }
 
-    return cart;
+      if (cart) {
+        return cart;
+      }
+
+      try {
+        return await this.prisma.cart.create({
+          data: {
+            userId,
+            status: 'ACTIVE',
+          },
+        });
+      } catch (error) {
+        // UX_Cart_OneActivePerUser: a parallel request created it first,
+        // so read that one.
+        if (!hasErrorCode(error, 'P2002') || attempt >= MAX_CART_ATTEMPTS) {
+          throw error;
+        }
+      }
+    }
   }
 
-  private async getAvailableStock(variantId: string): Promise<number> {
-    const inventories = await this.prisma.inventory.findMany({
+  // Runs a change to the active cart while holding a lock on its row, so that
+  // changes to one cart happen one after another, across all API instances.
+  private async withLockedActiveCart(
+    userId: string,
+    work: (tx: Prisma.TransactionClient, cartId: string) => Promise<void>,
+  ): Promise<string> {
+    for (let attempt = 1; attempt <= MAX_CART_ATTEMPTS; attempt += 1) {
+      const cart = await this.getActiveCart(userId);
+
+      try {
+        const applied = await this.prisma.$transaction(
+          async (tx) => {
+            // This write keeps the row locked until commit. It matches
+            // nothing when checkout has claimed the cart in the meantime.
+            const locked = await tx.cart.updateMany({
+              where: {
+                id: cart.id,
+                userId,
+                status: 'ACTIVE',
+              },
+              data: {
+                updatedAt: new Date(),
+              },
+            });
+
+            if (locked.count !== 1) {
+              return false;
+            }
+
+            await work(tx, cart.id);
+            return true;
+          },
+          {
+            maxWait: 10_000,
+            timeout: 10_000,
+            // Explicit, because reads must see what the previous lock
+            // holder committed.
+            isolationLevel: 'ReadCommitted',
+          },
+        );
+
+        if (applied) {
+          return cart.id;
+        }
+      } catch (error) {
+        // Deadlock victim (for example against checkout): safe to repeat
+        if (!hasErrorCode(error, 'P2034')) {
+          throw error;
+        }
+      }
+    }
+
+    throw new ConflictException(
+      'سبد خرید هم‌زمان در حال تغییر است؛ دوباره تلاش کنید.',
+    );
+  }
+
+  private async getAvailableStock(
+    variantId: string,
+    db: Prisma.TransactionClient,
+  ): Promise<number> {
+    const inventories = await db.inventory.findMany({
       where: {
         variantId,
         warehouse: {
@@ -61,8 +138,11 @@ export class CartsService {
     );
   }
 
-  private async validateVariant(variantId: string) {
-    const variant = await this.prisma.productVariant.findFirst({
+  private async validateVariant(
+    variantId: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
+    const variant = await db.productVariant.findFirst({
       where: {
         id: variantId,
         isActive: true,
@@ -226,48 +306,55 @@ export class CartsService {
 
   async addItem(userId: string, dto: AddCartItemDto) {
     await this.validateVariant(dto.variantId);
-    const cart = await this.getActiveCart(userId);
 
-    const existingItem = await this.prisma.cartItem.findUnique({
-      where: {
-        cartId_variantId: {
-          cartId: cart.id,
-          variantId: dto.variantId,
-        },
+    const cartId = await this.withLockedActiveCart(
+      userId,
+      async (tx, lockedCartId) => {
+        const existingItem = await tx.cartItem.findUnique({
+          where: {
+            cartId_variantId: {
+              cartId: lockedCartId,
+              variantId: dto.variantId,
+            },
+          },
+        });
+
+        const newQuantity = (existingItem?.quantity ?? 0) + dto.quantity;
+        const availableStock = await this.getAvailableStock(
+          dto.variantId,
+          tx,
+        );
+
+        if (newQuantity > availableStock) {
+          throw new BadRequestException(
+            `موجودی کافی نیست. موجودی قابل فروش: ${availableStock}`,
+          );
+        }
+
+        if (existingItem) {
+          await tx.cartItem.update({
+            where: {
+              id: existingItem.id,
+            },
+            data: {
+              quantity: newQuantity,
+            },
+          });
+        } else {
+          await tx.cartItem.create({
+            data: {
+              cartId: lockedCartId,
+              variantId: dto.variantId,
+              quantity: dto.quantity,
+            },
+          });
+        }
       },
-    });
-
-    const newQuantity = (existingItem?.quantity ?? 0) + dto.quantity;
-    const availableStock = await this.getAvailableStock(dto.variantId);
-
-    if (newQuantity > availableStock) {
-      throw new BadRequestException(
-        `موجودی کافی نیست. موجودی قابل فروش: ${availableStock}`,
-      );
-    }
-
-    if (existingItem) {
-      await this.prisma.cartItem.update({
-        where: {
-          id: existingItem.id,
-        },
-        data: {
-          quantity: newQuantity,
-        },
-      });
-    } else {
-      await this.prisma.cartItem.create({
-        data: {
-          cartId: cart.id,
-          variantId: dto.variantId,
-          quantity: dto.quantity,
-        },
-      });
-    }
+    );
 
     return {
       message: 'محصول با موفقیت به سبد خرید اضافه شد.',
-      cart: await this.formatCart(cart.id),
+      cart: await this.formatCart(cartId),
     };
   }
 
@@ -276,82 +363,94 @@ export class CartsService {
     itemId: string,
     dto: UpdateCartItemDto,
   ) {
-    const cart = await this.getActiveCart(userId);
+    const cartId = await this.withLockedActiveCart(
+      userId,
+      async (tx, lockedCartId) => {
+        const item = await tx.cartItem.findFirst({
+          where: {
+            id: itemId,
+            cartId: lockedCartId,
+          },
+        });
 
-    const item = await this.prisma.cartItem.findFirst({
-      where: {
-        id: itemId,
-        cartId: cart.id,
+        if (!item) {
+          throw new NotFoundException('کالای موردنظر در سبد خرید نیست.');
+        }
+
+        await this.validateVariant(item.variantId, tx);
+
+        const availableStock = await this.getAvailableStock(
+          item.variantId,
+          tx,
+        );
+
+        if (dto.quantity > availableStock) {
+          throw new BadRequestException(
+            `موجودی کافی نیست. موجودی قابل فروش: ${availableStock}`,
+          );
+        }
+
+        await tx.cartItem.update({
+          where: {
+            id: item.id,
+          },
+          data: {
+            quantity: dto.quantity,
+          },
+        });
       },
-    });
-
-    if (!item) {
-      throw new NotFoundException('کالای موردنظر در سبد خرید نیست.');
-    }
-
-    await this.validateVariant(item.variantId);
-
-    const availableStock = await this.getAvailableStock(item.variantId);
-
-    if (dto.quantity > availableStock) {
-      throw new BadRequestException(
-        `موجودی کافی نیست. موجودی قابل فروش: ${availableStock}`,
-      );
-    }
-
-    await this.prisma.cartItem.update({
-      where: {
-        id: item.id,
-      },
-      data: {
-        quantity: dto.quantity,
-      },
-    });
+    );
 
     return {
       message: 'تعداد محصول با موفقیت تغییر کرد.',
-      cart: await this.formatCart(cart.id),
+      cart: await this.formatCart(cartId),
     };
   }
 
   async removeItem(userId: string, itemId: string) {
-    const cart = await this.getActiveCart(userId);
+    const cartId = await this.withLockedActiveCart(
+      userId,
+      async (tx, lockedCartId) => {
+        const item = await tx.cartItem.findFirst({
+          where: {
+            id: itemId,
+            cartId: lockedCartId,
+          },
+        });
 
-    const item = await this.prisma.cartItem.findFirst({
-      where: {
-        id: itemId,
-        cartId: cart.id,
+        if (!item) {
+          throw new NotFoundException('کالای موردنظر در سبد خرید نیست.');
+        }
+
+        await tx.cartItem.delete({
+          where: {
+            id: item.id,
+          },
+        });
       },
-    });
-
-    if (!item) {
-      throw new NotFoundException('کالای موردنظر در سبد خرید نیست.');
-    }
-
-    await this.prisma.cartItem.delete({
-      where: {
-        id: item.id,
-      },
-    });
+    );
 
     return {
       message: 'محصول از سبد خرید حذف شد.',
-      cart: await this.formatCart(cart.id),
+      cart: await this.formatCart(cartId),
     };
   }
 
   async clearCart(userId: string) {
-    const cart = await this.getActiveCart(userId);
-
-    await this.prisma.cartItem.deleteMany({
-      where: {
-        cartId: cart.id,
+    const cartId = await this.withLockedActiveCart(
+      userId,
+      async (tx, lockedCartId) => {
+        await tx.cartItem.deleteMany({
+          where: {
+            cartId: lockedCartId,
+          },
+        });
       },
-    });
+    );
 
     return {
       message: 'سبد خرید خالی شد.',
-      cart: await this.formatCart(cart.id),
+      cart: await this.formatCart(cartId),
     };
   }
 }
