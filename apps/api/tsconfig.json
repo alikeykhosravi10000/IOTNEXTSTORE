@@ -26,6 +26,9 @@
     "dist",
     "test",
     "prisma.config.ts",
+    "vitest.config.ts",
+    "vitest.config.e2e.ts",
+    "vitest.env.ts",
     "auth-backup-20261205-225119"
   ]
 }
