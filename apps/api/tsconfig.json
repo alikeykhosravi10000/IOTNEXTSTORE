@@ -25,6 +25,7 @@
     "node_modules",
     "dist",
     "test",
+    "prisma.config.ts",
     "auth-backup-20261205-225119"
   ]
 }
