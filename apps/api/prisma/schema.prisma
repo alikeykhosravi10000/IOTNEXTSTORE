@@ -376,6 +376,7 @@ model Cart {
   user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   items CartItem[]
 
+  @@unique([userId], map: "UX_Cart_OneActivePerUser", where: raw("[status] = N'ACTIVE'"))
   @@index([userId, status])
 }
 
