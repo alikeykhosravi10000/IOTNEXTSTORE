@@ -8,7 +8,6 @@ import {
   Post,
   Req,
   Res,
-  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 
@@ -194,21 +193,7 @@ export class AuthController {
       REFRESH_COOKIE_NAME,
     );
 
-    const accountType =
-      await this.authService.getRefreshTokenAccountType(
-        token ?? '',
-      );
-
-    if (!accountType || !token) {
-      throw new UnauthorizedException(
-        'Refresh token is invalid or expired',
-      );
-    }
-
-    const result =
-      accountType === 'customer'
-        ? await this.customerAuthService.refresh(token)
-        : await this.authService.refresh(token);
+    const result = await this.authService.refresh(token ?? '');
 
     this.setRefreshCookie(
       response,

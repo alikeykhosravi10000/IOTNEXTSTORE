@@ -5,16 +5,28 @@
 
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { createHash, randomBytes } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+} from 'node:crypto';
 import { compare } from 'bcryptjs';
 
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ADMIN_ROLE_CODES } from './auth.constants.js';
 import type { AuthenticatedUser } from './interfaces/authenticated-user.interface.js';
 
+// A rotated refresh token is still accepted this long, so that parallel
+// requests sharing one cookie all receive the same replacement.
+export const REFRESH_REUSE_GRACE_MS = 30_000;
+
+// Upper bound for following a rotation chain on logout
+const LOGOUT_CHAIN_LIMIT = 20;
+
 @Injectable()
 export class AuthService {
   private readonly refreshDays: number;
+  private readonly rotationSecret: string;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -34,6 +46,10 @@ export class AuthService {
         'REFRESH_TOKEN_DAYS must be between 1 and 30',
       );
     }
+
+    this.rotationSecret = config.getOrThrow<string>(
+      'JWT_ACCESS_SECRET',
+    );
   }
 
   private hashToken(token: string): string {
@@ -44,6 +60,15 @@ export class AuthService {
 
   private createRefreshToken(): string {
     return randomBytes(48).toString('base64url');
+  }
+
+  // The replacement is derived from the old token, so it can be returned
+  // again without ever storing a raw token. Without the secret it cannot
+  // be predicted.
+  private nextRefreshToken(token: string): string {
+    return createHmac('sha512', this.rotationSecret)
+      .update(`refresh-rotation:${token}`)
+      .digest('base64url');
   }
 
   private getUserData(user: {
@@ -169,12 +194,20 @@ export class AuthService {
 
     return this.createSession(user);
   }
-  async getRefreshTokenAccountType(
-    rawToken: string,
-  ): Promise<'admin' | 'customer' | null> {
+  // Rotates the refresh token of an admin or a customer session
+  async refresh(rawToken: string) {
     if (!rawToken) {
-      return null;
+      throw new UnauthorizedException(
+        'Refresh token is required',
+      );
     }
+
+    const invalid = () =>
+      new UnauthorizedException(
+        'Refresh token is invalid or expired',
+      );
+
+    const now = new Date();
 
     const existing =
       await this.prisma.refreshToken.findUnique({
@@ -194,124 +227,96 @@ export class AuthService {
         },
       });
 
-    const now = new Date();
-
     if (
       !existing ||
-      existing.revokedAt ||
       existing.expiresAt <= now ||
       !existing.user.isActive
     ) {
-      return null;
-    }
-
-    const roles = existing.user.userRoles.map(
-      (item) => item.role.code,
-    );
-
-    const isAdmin = roles.some((role) =>
-      (ADMIN_ROLE_CODES as readonly string[]).includes(role),
-    );
-
-    const isCustomer = roles.includes('CUSTOMER');
-
-    if (isAdmin === isCustomer) {
-      return null;
-    }
-
-    return isAdmin ? 'admin' : 'customer';
-  }
-async refresh(rawToken: string) {
-    if (!rawToken) {
-      throw new UnauthorizedException(
-        'Refresh token is required',
-      );
-    }
-
-    const tokenHash = this.hashToken(rawToken);
-    const now = new Date();
-
-    const existing =
-      await this.prisma.refreshToken.findUnique({
-        where: {
-          tokenHash,
-        },
-        include: {
-          user: {
-            include: {
-              userRoles: {
-                include: {
-                  role: true,
-                },
-              },
-            },
-          },
-        },
-      });
-
-    if (
-      !existing ||
-      existing.revokedAt ||
-      existing.expiresAt <= now ||
-      !existing.user.isActive ||
-      !existing.user.userRoles.some(
-        (item) =>
-          (ADMIN_ROLE_CODES as readonly string[]).includes(
-            item.role.code,
-          ),
-      )
-    ) {
-      throw new UnauthorizedException(
-        'Refresh token is invalid or expired',
-      );
+      throw invalid();
     }
 
     const user = existing.user;
     const userData = this.getUserData(user);
 
+    const isAdmin = userData.roles.some((role) =>
+      (ADMIN_ROLE_CODES as readonly string[]).includes(role),
+    );
+
+    const isCustomer = userData.roles.includes('CUSTOMER');
+
+    // An account must be exactly one of the two
+    if (isAdmin === isCustomer) {
+      throw invalid();
+    }
+
     // Sign access token before rotating refresh token.
     const accessToken =
       await this.createAccessToken(userData);
 
-    const nextRefreshToken = this.createRefreshToken();
+    const refreshToken = this.nextRefreshToken(rawToken);
+    const refreshTokenHash = this.hashToken(refreshToken);
 
-    const nextExpiresAt = new Date(
-      Date.now() +
-      this.refreshDays * 24 * 60 * 60 * 1000,
-    );
+    let rotated = false;
 
-    await this.prisma.$transaction(async (tx) => {
-      const revoked = await tx.refreshToken.updateMany({
-        where: {
-          id: existing.id,
-          revokedAt: null,
-          expiresAt: {
-            gt: now,
+    if (!existing.revokedAt) {
+      rotated = await this.prisma.$transaction(async (tx) => {
+        const revoked = await tx.refreshToken.updateMany({
+          where: {
+            id: existing.id,
+            revokedAt: null,
+            expiresAt: {
+              gt: now,
+            },
           },
-        },
-        data: {
-          revokedAt: now,
-        },
-      });
+          data: {
+            revokedAt: now,
+          },
+        });
 
-      if (revoked.count !== 1) {
-        throw new UnauthorizedException(
-          'Refresh token has already been used',
-        );
+        if (revoked.count !== 1) {
+          return false;
+        }
+
+        await tx.refreshToken.create({
+          data: {
+            userId: user.id,
+            tokenHash: refreshTokenHash,
+            createdAt: now,
+            expiresAt: new Date(
+              now.getTime() +
+              this.refreshDays * 24 * 60 * 60 * 1000,
+            ),
+          },
+        });
+
+        return true;
+      });
+    }
+
+    if (!rotated) {
+      // Already used. Accept only if it was rotated moments ago and the
+      // replacement is still active (not logged out or revoked since).
+      const replacement =
+        await this.prisma.refreshToken.findUnique({
+          where: {
+            tokenHash: refreshTokenHash,
+          },
+        });
+
+      if (
+        !replacement ||
+        replacement.revokedAt ||
+        replacement.expiresAt <= now ||
+        Date.now() - replacement.createdAt.getTime() >
+          REFRESH_REUSE_GRACE_MS
+      ) {
+        throw invalid();
       }
-
-      await tx.refreshToken.create({
-        data: {
-          userId: user.id,
-          tokenHash: this.hashToken(nextRefreshToken),
-          expiresAt: nextExpiresAt,
-        },
-      });
-    });
+    }
 
     return {
       accessToken,
-      refreshToken: nextRefreshToken,
+      refreshToken,
       user: userData,
       expiresIn: 600,
       tokenType: 'Bearer' as const,
@@ -323,15 +328,34 @@ async refresh(rawToken: string) {
       return;
     }
 
-    await this.prisma.refreshToken.updateMany({
-      where: {
-        tokenHash: this.hashToken(rawToken),
-        revokedAt: null,
-      },
-      data: {
-        revokedAt: new Date(),
-      },
-    });
+    let token = rawToken;
+
+    // A parallel refresh may have replaced this token already, so the
+    // replacements are revoked too.
+    for (let step = 0; step < LOGOUT_CHAIN_LIMIT; step += 1) {
+      await this.prisma.refreshToken.updateMany({
+        where: {
+          tokenHash: this.hashToken(token),
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: new Date(),
+        },
+      });
+
+      token = this.nextRefreshToken(token);
+
+      const replacement =
+        await this.prisma.refreshToken.findUnique({
+          where: {
+            tokenHash: this.hashToken(token),
+          },
+        });
+
+      if (!replacement) {
+        return;
+      }
+    }
   }
 
   async getProfile(
