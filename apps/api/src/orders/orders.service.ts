@@ -7,9 +7,13 @@ import {
 
 import { randomUUID } from 'node:crypto';
 
-import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
+import { serializableTransaction } from '../prisma/transaction-retry.js';
+import {
+  heldReservations,
+  releaseAndCancel,
+} from './order-lifecycle.js';
 
 import { ListOrdersDto } from './dto/list-orders.dto.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
@@ -55,7 +59,9 @@ export class OrdersService {
   // ==========================================
 
   async createFromCart(userId: string, dto: CreateOrderDto) {
-    const order = await this.prisma.$transaction(
+    // A conflict repeats the whole transaction; payment comes after it
+    const order = await serializableTransaction(
+      this.prisma,
       async (tx) => {
         // 1. Resolve shipping address
 
@@ -271,17 +277,10 @@ export class OrdersService {
           throw new BadRequestException('مبلغ سفارش معتبر نیست');
         }
 
-        // 6. Reserve inventory and remember exact allocations
-
-        const allocations: Array<{
-          variantId: string;
-          inventoryId: string;
-          quantity: number;
-        }> = [];
+        // 6. Check availability. Nothing is held for the order: stock is
+        // taken when the payment succeeds, so this is only an early answer.
 
         for (const item of fullCart.items) {
-          let remaining = item.quantity;
-
           const inventories = await tx.inventory.findMany({
             where: {
               variantId: item.variantId,
@@ -289,65 +288,23 @@ export class OrdersService {
                 isActive: true,
               },
             },
-            orderBy: {
-              warehouseId: 'asc',
-            },
             select: {
-              id: true,
               quantityOnHand: true,
               quantityReserved: true,
             },
           });
 
-          for (const inventory of inventories) {
-            if (remaining <= 0) {
-              break;
-            }
+          const available = inventories.reduce(
+            (sum, inventory) =>
+              sum +
+              Math.max(
+                0,
+                inventory.quantityOnHand - inventory.quantityReserved,
+              ),
+            0,
+          );
 
-            const available = Math.max(
-              0,
-              inventory.quantityOnHand -
-                inventory.quantityReserved,
-            );
-
-            if (available <= 0) {
-              continue;
-            }
-
-            const reserveQuantity = Math.min(
-              available,
-              remaining,
-            );
-
-            const reservation = await tx.inventory.updateMany({
-              where: {
-                id: inventory.id,
-                quantityOnHand: inventory.quantityOnHand,
-                quantityReserved: inventory.quantityReserved,
-              },
-              data: {
-                quantityReserved: {
-                  increment: reserveQuantity,
-                },
-              },
-            });
-
-            if (reservation.count !== 1) {
-              throw new BadRequestException(
-                'موجودی کالا همزمان تغییر کرده است لطفا دوباره تلاش کنید',
-              );
-            }
-
-            allocations.push({
-              variantId: item.variantId,
-              inventoryId: inventory.id,
-              quantity: reserveQuantity,
-            });
-
-            remaining -= reserveQuantity;
-          }
-
-          if (remaining > 0) {
+          if (available < item.quantity) {
             throw new BadRequestException(
               `موجودی کالای ${item.variant.name} کافی نیست`,
             );
@@ -411,41 +368,7 @@ export class OrdersService {
           },
         });
 
-        // 8. Persist reservation allocations
-
-        const orderItemByVariant = new Map(
-          order.items.map((item) => [
-            item.variantId,
-            item.id,
-          ]),
-        );
-
-        const reservationRows = allocations.map((allocation) => {
-          const orderItemId = orderItemByVariant.get(
-            allocation.variantId,
-          );
-
-          if (!orderItemId) {
-            throw new BadRequestException(
-              'ثبت تخصیص موجودی سفارش با خطا مواجه شد',
-            );
-          }
-
-          return {
-            orderItemId,
-            inventoryId: allocation.inventoryId,
-            quantity: allocation.quantity,
-            status: 'ACTIVE',
-          };
-        });
-
-        if (reservationRows.length > 0) {
-          await tx.inventoryReservation.createMany({
-            data: reservationRows,
-          });
-        }
-
-        // 9. Convert cart and remove items
+        // 8. Convert cart and remove items
 
         const convertedCart = await tx.cart.updateMany({
           where: {
@@ -471,11 +394,6 @@ export class OrdersService {
         });
 
         return order;
-      },
-      {
-        maxWait: 10000,
-        timeout: 30000,
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       },
     );
 
@@ -509,7 +427,8 @@ export class OrdersService {
   // ==========================================
 
   async cancelMyOrder(userId: string, orderId: string) {
-    return this.prisma.$transaction(
+    return serializableTransaction(
+      this.prisma,
       async (tx) => {
         const order = await tx.order.findFirst({
           where: {
@@ -575,110 +494,29 @@ export class OrdersService {
 
         // Verify all reservation records before changing anything.
 
-        const reservationsToRelease: Array<{
-          id: string;
-          inventoryId: string;
-          quantity: number;
-        }> = [];
+        const reservationsToRelease = heldReservations(
+          order.items,
+        );
 
-        for (const item of order.items) {
-          const activeReservations = item.reservations.filter(
-            (reservation) => reservation.status === 'ACTIVE',
-          );
-
-          const activeQuantity = activeReservations.reduce(
-            (sum, reservation) => sum + reservation.quantity,
-            0,
-          );
-
-          if (
-            activeReservations.length === 0 ||
-            activeQuantity !== item.quantity ||
-            activeReservations.some(
-              (reservation) =>
-                !Number.isInteger(reservation.quantity) ||
-                reservation.quantity <= 0,
-            )
-          ) {
-            throw new BadRequestException(
-              'اطلاعات رزرو موجودی این سفارش کامل نیست برای جلوگیری از تغییر اشتباه موجودی لغو سفارش انجام نشد',
-            );
-          }
-
-          reservationsToRelease.push(...activeReservations);
-        }
-
-        // Release each reservation exactly once.
-
-        for (const reservation of reservationsToRelease) {
-          const released = await tx.inventoryReservation.updateMany({
-            where: {
-              id: reservation.id,
-              status: 'ACTIVE',
-            },
-            data: {
-              status: 'RELEASED',
-              releasedAt: new Date(),
-            },
-          });
-
-          if (released.count !== 1) {
-            throw new BadRequestException(
-              'رزرو موجودی قبلا آزاد شده یا همزمان تغییر کرده است',
-            );
-          }
-
-          const inventoryUpdated = await tx.inventory.updateMany({
-            where: {
-              id: reservation.inventoryId,
-              quantityReserved: {
-                gte: reservation.quantity,
-              },
-            },
-            data: {
-              quantityReserved: {
-                decrement: reservation.quantity,
-              },
-            },
-          });
-
-          if (inventoryUpdated.count !== 1) {
-            throw new BadRequestException(
-              'موجودی رزروشده با اطلاعات سفارش مطابقت ندارد عملیات لغو متوقف شد',
-            );
-          }
-        }
-
-        // Change order status only if it is still pending.
-
-        const cancelled = await tx.order.updateMany({
-          where: {
-            id: order.id,
-            userId,
-            status: 'PENDING',
-          },
-          data: {
-            status: 'CANCELLED',
-          },
-        });
-
-        if (cancelled.count !== 1) {
+        if (!reservationsToRelease) {
           throw new BadRequestException(
-            'وضعیت سفارش همزمان تغییر کرده است دوباره وضعیت سفارش را بررسی کنید',
+            'اطلاعات رزرو موجودی این سفارش کامل نیست برای جلوگیری از تغییر اشتباه موجودی لغو سفارش انجام نشد',
           );
         }
+
+        // Release each reservation exactly once, then cancel the order.
+
+        await releaseAndCancel(tx, order.id, reservationsToRelease);
 
         return {
-          message: 'سفارش با موفقیت لغو شد و موجودی رزروشده آزاد گردید',
+          message:
+            reservationsToRelease.length > 0
+              ? 'سفارش با موفقیت لغو شد و موجودی رزروشده آزاد گردید'
+              : 'سفارش با موفقیت لغو شد',
           orderId: order.id,
           orderNumber: order.orderNumber,
           status: 'CANCELLED',
         };
-      },
-      {
-        maxWait: 10000,
-        timeout: 30000,
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       },
     );
   }
