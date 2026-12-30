@@ -369,7 +369,7 @@ export default function MyOrderDetailPage() {
                 <div className="mt-5 border-t border-slate-100 pt-5">
                   <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
                     <p className="text-sm leading-7 text-amber-800">
-                      این سفارش هنوز پرداخت نشده است. در صورت لغو موجودی رزروشده آن آزاد خواهد شد.
+                      این سفارش هنوز پرداخت نشده است. موجودی کالاها تا زمان پرداخت برای شما رزرو نمی‌شود و سفارش پرداخت‌نشده پس از مدتی خودکار لغو می‌شود.
                     </p>
 
                     <button
