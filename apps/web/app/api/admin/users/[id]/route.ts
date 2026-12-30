@@ -6,6 +6,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,7 +64,8 @@ export async function PATCH(
   }
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/users/${encodeURIComponent(id)}`,
       {
         method: "PATCH",
@@ -87,12 +89,13 @@ export async function PATCH(
             "ویرایش اطلاعات مدیر ناموفق بود",
           ),
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
@@ -132,7 +135,8 @@ export async function DELETE(
   }
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/users/${encodeURIComponent(id)}`,
       {
         method: "DELETE",
@@ -154,12 +158,13 @@ export async function DELETE(
             "حذف دسترسی مدیریتی ناموفق بود",
           ),
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
