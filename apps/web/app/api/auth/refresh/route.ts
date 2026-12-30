@@ -17,14 +17,17 @@ export async function POST(request: NextRequest) {
     return sessionExpiredResponse();
   }
 
-  const result = await refreshSession(refreshToken);
+  const result = await refreshSession(request, refreshToken);
 
   if (result.status === "invalid") {
     return sessionExpiredResponse();
   }
 
   if (result.status === "unavailable") {
-    return sessionUnavailableResponse(result.httpStatus);
+    return sessionUnavailableResponse(
+      result.httpStatus,
+      result.retryAfter,
+    );
   }
 
   const response = NextResponse.json({ success: true });
