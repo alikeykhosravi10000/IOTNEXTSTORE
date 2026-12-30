@@ -2,14 +2,21 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { serializableTransaction } from '../prisma/transaction-retry.js';
+import {
+  expiryCutoff,
+  finalizePaidOrder,
+} from '../orders/order-lifecycle.js';
 
 import {
   PAYMENT_GATEWAY,
@@ -87,6 +94,8 @@ function decimalToRial(
 
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
 
@@ -267,12 +276,18 @@ export class PaymentsService {
       );
     }
 
-    if (payment.status === 'PAID') {
+    // A paid order that is still PENDING (recorded before orders advanced on
+    // payment) is finalized below instead.
+    if (payment.status === 'PAID' && payment.order.status !== 'PENDING') {
       return {
         paymentId: payment.id,
         status: 'PAID',
         alreadyCompleted: true,
       };
+    }
+
+    if (payment.status === 'PAID') {
+      return this.confirmPayment(payment.id, trackId, null);
     }
 
     if (payment.status !== 'PENDING') {
@@ -345,33 +360,53 @@ export class PaymentsService {
       );
     }
 
+    return this.confirmPayment(
+      payment.id,
+      trackId,
+      verification.transactionId,
+    );
+  }
+
+  // The internal boundary of a successful payment: records it, consumes the
+  // reservations and advances the order, all in one transaction.
+  private async confirmPayment(
+    paymentId: string,
+    trackId: string,
+    transactionId: string | null,
+  ) {
+    const changed = 'Payment state changed. Please refresh payment status.';
+
     try {
-      return await this.prisma.$transaction(
+      return await serializableTransaction(
+        this.prisma,
         async (tx) => {
-          const current =
-            await tx.payment.findUnique({
-              where: {
-                id: payment.id,
-              },
-              include: {
-                order: {
-                  select: {
-                    id: true,
-                    status: true,
-                    grandTotal: true,
-                    currencyCode: true,
-                  },
+          const current = await tx.payment.findUnique({
+            where: {
+              id: paymentId,
+            },
+            include: {
+              order: {
+                select: {
+                  id: true,
+                  status: true,
+                  grandTotal: true,
+                  currencyCode: true,
+                  createdAt: true,
                 },
               },
-            });
+            },
+          });
 
           if (!current) {
-            throw new NotFoundException(
-              'Payment not found',
-            );
+            throw new NotFoundException('Payment not found');
           }
 
+          // Repeated result: nothing is applied twice
           if (current.status === 'PAID') {
+            if (current.order.status === 'PENDING') {
+              await finalizePaidOrder(tx, current.order.id);
+            }
+
             return {
               paymentId: current.id,
               status: 'PAID',
@@ -381,48 +416,51 @@ export class PaymentsService {
 
           if (
             current.status !== 'PENDING' ||
-            current.order.status !== 'PENDING'
+            current.order.status !== 'PENDING' ||
+            !transactionId
           ) {
             throw new ConflictException(
               'Payment or order is no longer payable',
             );
           }
 
+          // Same boundary as the expiry sweep, even if it has not run yet
+          const cutoff = expiryCutoff();
+
+          if (cutoff && current.order.createdAt <= cutoff) {
+            throw new ConflictException('Order has expired');
+          }
+
           if (
             current.authority !== trackId ||
             current.provider !== 'MOCK' ||
-            !current.amount.equals(
-              current.order.grandTotal,
-            ) ||
-            current.currencyCode !==
-              current.order.currencyCode
+            !current.amount.equals(current.order.grandTotal) ||
+            current.currencyCode !== current.order.currencyCode
           ) {
             throw new ConflictException(
               'Payment data changed during verification',
             );
           }
 
-          const updated =
-            await tx.payment.updateMany({
-              where: {
-                id: current.id,
-                status: 'PENDING',
-                authority: trackId,
-                provider: 'MOCK',
-              },
-              data: {
-                status: 'PAID',
-                providerTransactionId:
-                  verification.transactionId,
-                paidAt: new Date(),
-              },
-            });
+          const updated = await tx.payment.updateMany({
+            where: {
+              id: current.id,
+              status: 'PENDING',
+              authority: trackId,
+              provider: 'MOCK',
+            },
+            data: {
+              status: 'PAID',
+              providerTransactionId: transactionId,
+              paidAt: new Date(),
+            },
+          });
 
           if (updated.count !== 1) {
-            throw new ConflictException(
-              'Payment was already processed',
-            );
+            throw new ConflictException('Payment was already processed');
           }
+
+          await finalizePaidOrder(tx, current.order.id);
 
           return {
             paymentId: current.id,
@@ -430,23 +468,19 @@ export class PaymentsService {
             alreadyCompleted: false,
           };
         },
-        {
-          isolationLevel:
-            Prisma.TransactionIsolationLevel.Serializable,
-        },
+        changed,
       );
     } catch (error) {
-      if (
-        error instanceof ConflictException ||
-        error instanceof NotFoundException
-      ) {
-        throw error;
+      if (!(error instanceof HttpException)) {
+        // A real database failure is not a conflict and not a success
+        this.logger.error(
+          `Payment ${paymentId} could not be confirmed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
       }
 
-      // Prisma serialization conflict or database failure.
-      throw new ConflictException(
-        'Payment state changed. Please refresh payment status.',
-      );
+      throw error;
     }
   }
 
