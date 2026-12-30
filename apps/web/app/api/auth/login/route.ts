@@ -10,6 +10,7 @@ import {
   safeError,
   setAuthCookies,
 } from "../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -41,7 +42,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const upstream = await fetch(`${API_BASE}/api/auth/login`, {
+    const upstream = await apiFetch(request, `${API_BASE}/api/auth/login`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -56,7 +57,7 @@ export async function POST(request: NextRequest) {
     if (!upstream.ok) {
       return NextResponse.json(
         { message: safeError(data, "ورود ناموفق بود.") },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
