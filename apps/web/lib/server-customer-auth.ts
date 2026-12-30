@@ -10,6 +10,7 @@ import {
   safeError,
   setAuthCookies,
 } from "./server-auth";
+import { apiFetch, retryAfterHeaders } from "./client-ip";
 
 export async function proxyCustomerAuth(
   request: NextRequest,
@@ -44,27 +45,34 @@ export async function proxyCustomerAuth(
   }
 
   try {
-    const upstream = await fetch(`${API_BASE}/api/auth/customer/${endpoint}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: WEB_ORIGIN,
+    const upstream = await apiFetch(
+      request,
+      `${API_BASE}/api/auth/customer/${endpoint}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: WEB_ORIGIN,
+        },
+        body: JSON.stringify(body),
+        cache: "no-store",
       },
-      body: JSON.stringify(body),
-      cache: "no-store",
-    });
+    );
 
     const data = await readJson(upstream);
 
     if (!upstream.ok) {
       return NextResponse.json(
         { message: safeError(data, "درخواست انجام نشد.") },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     if (!createSession) {
-      return NextResponse.json(data, { status: upstream.status });
+      return NextResponse.json(data, {
+        status: upstream.status,
+        headers: retryAfterHeaders(upstream),
+      });
     }
 
     const accessToken = readObject(data).accessToken;

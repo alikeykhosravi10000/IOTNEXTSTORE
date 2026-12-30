@@ -1,5 +1,6 @@
 
 import { NextResponse } from "next/server";
+import { apiFetch } from "./client-ip";
 
 export const API_BASE =
   process.env.API_INTERNAL_URL || "http://127.0.0.1:3001";
@@ -101,13 +102,14 @@ export type RefreshResult =
   // The refresh token is definitely not usable: the session is over
   | { status: "invalid" }
   // Temporary problem: the session must be kept
-  | { status: "unavailable"; httpStatus: number };
+  | { status: "unavailable"; httpStatus: number; retryAfter?: string };
 
 export async function refreshSession(
+  request: { headers: Headers },
   refreshToken: string,
 ): Promise<RefreshResult> {
   try {
-    const response = await fetch(`${API_BASE}/api/auth/refresh`, {
+    const response = await apiFetch(request, `${API_BASE}/api/auth/refresh`, {
       method: "POST",
       headers: {
         Origin: WEB_ORIGIN,
@@ -125,6 +127,7 @@ export async function refreshSession(
       return {
         status: "unavailable",
         httpStatus: response.status === 429 ? 429 : 503,
+        retryAfter: response.headers.get("retry-after") ?? undefined,
       };
     }
 
@@ -161,13 +164,17 @@ export function sessionExpiredResponse(): NextResponse {
 
 export function sessionUnavailableResponse(
   status: number,
+  retryAfter?: string,
 ): NextResponse {
   return NextResponse.json(
     {
       message:
         "ارتباط با سرور موقتاً برقرار نشد؛ کمی بعد دوباره تلاش کنید.",
     },
-    { status },
+    {
+      status,
+      headers: retryAfter ? { "Retry-After": retryAfter } : undefined,
+    },
   );
 }
 
