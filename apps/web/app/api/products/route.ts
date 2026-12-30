@@ -1,5 +1,6 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { API_BASE } from "@/lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const dynamic = "force-dynamic";
 
@@ -8,7 +9,7 @@ export async function GET(request: NextRequest) {
   const query = request.nextUrl.search;
 
   try {
-    const upstream = await fetch(`${baseUrl}/api/products${query}`, {
+    const upstream = await apiFetch(request, `${baseUrl}/api/products${query}`, {
       method: "GET",
       headers: {
         Accept: "application/json",
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
         "Content-Type":
           upstream.headers.get("content-type") || "application/json",
         "Cache-Control": "no-store",
+        ...retryAfterHeaders(upstream),
       },
     });
   } catch {
