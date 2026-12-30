@@ -6,6 +6,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,7 +33,8 @@ export async function GET(
   const { id } = await context.params;
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/orders/${encodeURIComponent(id)}`,
       {
         method: "GET",
@@ -53,12 +55,13 @@ export async function GET(
             "دریافت جزئیات سفارش ناموفق بود",
           ),
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
