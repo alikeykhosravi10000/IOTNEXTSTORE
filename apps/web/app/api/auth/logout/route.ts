@@ -6,6 +6,7 @@ import {
   WEB_ORIGIN,
   clearAuthCookies,
 } from "../../../../lib/server-auth";
+import { apiFetch } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +16,7 @@ export async function POST(request: NextRequest) {
 
   try {
     if (refreshToken) {
-      await fetch(`${API_BASE}/api/auth/logout`, {
+      await apiFetch(request, `${API_BASE}/api/auth/logout`, {
         method: "POST",
         headers: {
           Origin: WEB_ORIGIN,
