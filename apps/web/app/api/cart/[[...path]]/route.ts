@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { API_BASE, WEB_ORIGIN } from "@/lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ async function sendCartRequest(
     options.body = await request.arrayBuffer();
   }
 
-  return fetch(targetUrl, options);
+  return apiFetch(request, targetUrl, options);
 }
 
 async function proxyCart(
@@ -89,6 +90,7 @@ async function proxyCart(
           upstream.headers.get("content-type") ||
           "application/json",
         "Cache-Control": "no-store",
+        ...retryAfterHeaders(upstream),
       },
     });
   } catch {
