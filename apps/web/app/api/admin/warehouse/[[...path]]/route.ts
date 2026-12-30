@@ -7,6 +7,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -80,7 +81,7 @@ async function proxyRequest(
       body = JSON.stringify(requestBody);
     }
 
-    const upstream = await fetch(url, {
+    const upstream = await apiFetch(request, url, {
       method,
       headers,
       body,
@@ -99,12 +100,14 @@ async function proxyRequest(
         },
         {
           status: upstream.status,
+        headers: retryAfterHeaders(upstream),
         },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch (error) {
     console.error("[Warehouse Proxy Error]", error);
