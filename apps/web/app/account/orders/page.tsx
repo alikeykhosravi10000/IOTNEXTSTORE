@@ -27,6 +27,7 @@ type OrdersResponse = {
 
 const ORDER_STATUS: Record<string, string> = {
   PENDING: "در انتظار پرداخت",
+  PAID: "پرداخت شده",
   PROCESSING: "در حال پردازش",
   CONFIRMED: "تأیید شده",
   SHIPPED: "ارسال شده",
