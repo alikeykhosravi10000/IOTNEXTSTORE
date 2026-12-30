@@ -1,14 +1,16 @@
 
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { API_BASE } from "@/lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   const baseUrl = API_BASE.replace(/\/+$/, "");
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${baseUrl}/api/products/categories`,
       {
         method: "GET",
@@ -28,6 +30,7 @@ export async function GET() {
           upstream.headers.get("content-type") ||
           "application/json",
         "Cache-Control": "no-store",
+        ...retryAfterHeaders(upstream),
       },
     });
   } catch {
