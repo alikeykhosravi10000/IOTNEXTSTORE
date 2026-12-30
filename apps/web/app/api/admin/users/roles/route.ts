@@ -5,6 +5,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,7 +21,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/users/roles`,
       {
         method: "GET",
@@ -41,12 +43,13 @@ export async function GET(request: NextRequest) {
             "دریافت نقش‌های مدیریتی ناموفق بود",
           ),
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
