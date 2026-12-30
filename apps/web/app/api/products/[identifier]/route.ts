@@ -1,5 +1,6 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { API_BASE } from "@/lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 type RouteContext = {
   params: Promise<{ identifier: string }>;
@@ -19,7 +20,7 @@ export async function GET(
       `${baseUrl}/api/products/${encodeURIComponent(identifier)}` +
       request.nextUrl.search;
 
-    const upstream = await fetch(targetUrl, {
+    const upstream = await apiFetch(request, targetUrl, {
       method: "GET",
       headers: {
         Accept: request.headers.get("accept") || "application/json",
@@ -33,6 +34,7 @@ export async function GET(
         "Content-Type":
           upstream.headers.get("content-type") || "application/json",
         "Cache-Control": "no-store",
+        ...retryAfterHeaders(upstream),
       },
     });
   } catch {
