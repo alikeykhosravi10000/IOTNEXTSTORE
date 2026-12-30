@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { API_BASE, readJson } from "../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,7 +18,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const upstream = await fetch(`${API_BASE}/api/auth/me`, {
+    const upstream = await apiFetch(request, `${API_BASE}/api/auth/me`, {
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -30,7 +31,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(
       { message: "خطا در دریافت اطلاعات حساب." },
-      { status: upstream.status },
+      { status: upstream.status, headers: retryAfterHeaders(upstream) },
     );
   } catch {
     return NextResponse.json(
