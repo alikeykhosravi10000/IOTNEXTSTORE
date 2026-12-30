@@ -5,6 +5,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,7 +21,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/products/options`,
       {
         headers: {
@@ -35,12 +37,13 @@ export async function GET(request: NextRequest) {
     if (!upstream.ok) {
       return NextResponse.json(
         { message: safeError(data, "دریافت گزینه‌ها ناموفق بود") },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
