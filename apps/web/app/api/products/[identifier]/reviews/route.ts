@@ -1,5 +1,6 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { API_BASE, WEB_ORIGIN } from "@/lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 type RouteContext = {
   params: Promise<{ identifier: string }>;
@@ -57,13 +58,14 @@ async function proxyReviews(
       options.body = await request.arrayBuffer();
     }
 
-    const upstream = await fetch(targetUrl, options);
+    const upstream = await apiFetch(request, targetUrl, options);
 
     return new NextResponse(upstream.body, {
       status: upstream.status,
       headers: {
         "Content-Type": upstream.headers.get("content-type") || "application/json",
         "Cache-Control": "no-store",
+        ...retryAfterHeaders(upstream),
       },
     });
   } catch {
