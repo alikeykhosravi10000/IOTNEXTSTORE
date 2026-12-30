@@ -3,10 +3,7 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 
-import {
-  ThrottlerGuard,
-  ThrottlerModule,
-} from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 
 import { createObserveModule } from '@nestjs/observe';
 
@@ -19,6 +16,7 @@ import { CartsModule } from './carts/carts.module.js';
 import { WarehouseModule } from './warehouse/warehouse.module.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
+import { ClientIpThrottlerGuard } from './common/client-ip-throttler.guard.js';
 
 export const {
   ObserveModule,
@@ -57,7 +55,7 @@ export const {
     AppService,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: ClientIpThrottlerGuard,
     },
   ],
 })

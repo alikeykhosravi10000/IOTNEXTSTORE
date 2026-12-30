@@ -12,14 +12,35 @@ import {
   AppModule,
   ObserveInstrument,
 } from './app.module.js';
+import { assertRateLimitConfig } from './common/client-ip.js';
+
+// Runs after app.module.js is imported, so values from .env are loaded
+function loadRateLimitConfig() {
+  try {
+    return assertRateLimitConfig(process.env);
+  } catch (error) {
+    console.error(
+      'Failed to start IOTNEXTSTORE API:',
+      error instanceof Error ? error.message : error,
+    );
+
+    // Exit at once: open handles must not keep a misconfigured process alive
+    process.exit(1);
+  }
+}
 
 async function bootstrap() {
+  const { trustedProxies } = loadRateLimitConfig();
+
   const app = await NestFactory.create<NestExpressApplication>(
     AppModule,
     {
       instrument: ObserveInstrument,
     },
   );
+
+  // Reverse proxies allowed to report the client in X-Forwarded-For
+  app.set('trust proxy', trustedProxies);
 
   app.use(helmet());
 
