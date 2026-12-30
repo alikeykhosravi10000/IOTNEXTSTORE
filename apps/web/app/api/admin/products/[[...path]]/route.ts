@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { API_BASE, WEB_ORIGIN } from "@/lib/server-auth";
+import { apiFetch } from "@/lib/client-ip";
 
 type RouteContext = {
   params: Promise<{
@@ -65,7 +66,7 @@ async function proxyProductsRequest(
   }
 
   try {
-    const upstream = await fetch(targetUrl, requestOptions);
+    const upstream = await apiFetch(request, targetUrl, requestOptions);
 
     const responseHeaders = new Headers();
     const upstreamContentType = upstream.headers.get("content-type");
@@ -80,6 +81,12 @@ async function proxyProductsRequest(
     }
 
     responseHeaders.set("Cache-Control", "no-store");
+
+  const retryAfter = upstream.headers.get("retry-after");
+
+  if (retryAfter) {
+    responseHeaders.set("Retry-After", retryAfter);
+  }
 
     return new NextResponse(upstream.body, {
       status: upstream.status,
