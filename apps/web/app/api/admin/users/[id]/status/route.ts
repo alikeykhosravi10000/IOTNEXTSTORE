@@ -6,6 +6,7 @@ import {
   readJson,
   safeError,
 } from "../../../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -57,7 +58,8 @@ export async function PATCH(
   }
 
   try {
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/users/${encodeURIComponent(id)}/status`,
       {
         method: "PATCH",
@@ -81,12 +83,13 @@ export async function PATCH(
             "تغییر وضعیت مدیر ناموفق بود",
           ),
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
