@@ -6,6 +6,7 @@ import {
   readJson,
   safeError,
 } from "../../../../lib/server-auth";
+import { apiFetch, retryAfterHeaders } from "@/lib/client-ip";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,7 +32,8 @@ export async function GET(request: NextRequest) {
   try {
     const query = request.nextUrl.searchParams.toString();
 
-    const upstream = await fetch(
+    const upstream = await apiFetch(
+      request,
       `${API_BASE}/api/admin/users${query ? `?${query}` : ""}`,
       {
         method: "GET",
@@ -47,12 +49,13 @@ export async function GET(request: NextRequest) {
     if (!upstream.ok) {
       return NextResponse.json(
         { message: safeError(data, "دریافت فهرست مدیران ناموفق بود") },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
@@ -88,7 +91,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const upstream = await fetch(`${API_BASE}/api/admin/users`, {
+    const upstream = await apiFetch(request, `${API_BASE}/api/admin/users`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -104,12 +107,13 @@ export async function POST(request: NextRequest) {
     if (!upstream.ok) {
       return NextResponse.json(
         { message: safeError(data, "ایجاد مدیر جدید ناموفق بود") },
-        { status: upstream.status },
+        { status: upstream.status, headers: retryAfterHeaders(upstream) },
       );
     }
 
     return NextResponse.json(data, {
       status: upstream.status,
+      headers: retryAfterHeaders(upstream),
     });
   } catch {
     return NextResponse.json(
