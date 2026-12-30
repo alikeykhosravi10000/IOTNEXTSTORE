@@ -11,6 +11,7 @@ import {
   setAuthCookies,
   type RefreshedSession,
 } from "./lib/server-auth";
+import { apiFetch } from "./lib/client-ip";
 
 const ADMIN_ROLES = [
   "SUPER_ADMIN",
@@ -21,10 +22,11 @@ const ADMIN_ROLES = [
 
 // true or false when the API answered, null when it could not be asked
 async function hasAdminRole(
+  request: NextRequest,
   accessToken: string,
 ): Promise<boolean | null> {
   try {
-    const response = await fetch(`${API_BASE}/api/auth/me`, {
+    const response = await apiFetch(request, `${API_BASE}/api/auth/me`, {
       headers: { Authorization: `Bearer ${accessToken}` },
       cache: "no-store",
       signal: AbortSignal.timeout(5_000),
@@ -80,7 +82,7 @@ export async function proxy(request: NextRequest) {
   let session: RefreshedSession | null = null;
 
   if (!accessToken && refreshToken) {
-    const result = await refreshSession(refreshToken);
+    const result = await refreshSession(request, refreshToken);
 
     if (result.status === "invalid") {
       if (isApi) return sessionExpiredResponse();
@@ -92,7 +94,12 @@ export async function proxy(request: NextRequest) {
 
     if (result.status === "unavailable") {
       // Keep the cookies; the next request tries again
-      if (isApi) return sessionUnavailableResponse(result.httpStatus);
+      if (isApi) {
+        return sessionUnavailableResponse(
+          result.httpStatus,
+          result.retryAfter,
+        );
+      }
 
       return isLoginPage ? forward() : adminUnavailableResponse();
     }
@@ -114,7 +121,7 @@ export async function proxy(request: NextRequest) {
   } else {
     // Route handlers are protected by the API itself; this check only
     // decides which admin page to show.
-    const admin = await hasAdminRole(accessToken);
+    const admin = await hasAdminRole(request, accessToken);
 
     if (isLoginPage) {
       response =
