@@ -25,6 +25,7 @@ import { UpdateWarehouseDto } from './dto/update-warehouse.dto.js';
 import { ListInventoryDto } from './dto/list-inventory.dto.js';
 import { CreateStockMovementDto } from './dto/create-stock-movement.dto.js';
 import { TransferStockDto } from './dto/transfer-stock.dto.js';
+import { CancelOperationDto } from './dto/cancel-operation.dto.js';
 import { UpdateReorderPointDto } from './dto/update-reorder-point.dto.js';
 import { ListStockMovementsDto } from './dto/list-stock-movements.dto.js';
 
@@ -109,6 +110,15 @@ export class WarehouseController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.warehouseService.transferStock(dto, request.user);
+  }
+
+  // Cancel an unconfirmed stock operation
+  @Post('operations/cancel')
+  cancelOperation(
+    @Body() dto: CancelOperationDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.warehouseService.cancelOperation(dto, request.user);
   }
 
   // Stock movement history

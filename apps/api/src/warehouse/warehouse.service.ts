@@ -7,7 +7,10 @@ import {
 } from '@nestjs/common';
 
 import { PrismaService } from '../prisma/prisma.service.js';
+import { serializableTransaction } from '../prisma/transaction-retry.js';
 import { Prisma } from '../generated/prisma/client.js';
+
+import { cancelKey, runOnce } from './idempotent-operation.js';
 
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface.js';
 
@@ -16,8 +19,31 @@ import { UpdateWarehouseDto } from './dto/update-warehouse.dto.js';
 import { ListInventoryDto } from './dto/list-inventory.dto.js';
 import { CreateStockMovementDto } from './dto/create-stock-movement.dto.js';
 import { TransferStockDto } from './dto/transfer-stock.dto.js';
+import { CancelOperationDto } from './dto/cancel-operation.dto.js';
 import { UpdateReorderPointDto } from './dto/update-reorder-point.dto.js';
 import { ListStockMovementsDto } from './dto/list-stock-movements.dto.js';
+
+// Everything a request asks for. A repeated key must match all of it.
+function movementPayload(dto: CreateStockMovementDto) {
+  return {
+    variantId: dto.variantId.toLowerCase(),
+    warehouseId: dto.warehouseId.toLowerCase(),
+    quantity: dto.quantity,
+    reason: dto.reason ?? null,
+    referenceType: dto.referenceType ?? null,
+    referenceId: dto.referenceId ?? null,
+  };
+}
+
+function transferPayload(dto: TransferStockDto) {
+  return {
+    variantId: dto.variantId.toLowerCase(),
+    sourceWarehouseId: dto.sourceWarehouseId.toLowerCase(),
+    destinationWarehouseId: dto.destinationWarehouseId.toLowerCase(),
+    quantity: dto.quantity,
+    reason: dto.reason ?? null,
+  };
+}
 
 @Injectable()
 export class WarehouseService {
@@ -288,30 +314,94 @@ export class WarehouseService {
     return warehouse;
   }
 
+  // Serializable, like every stock operation: no stock can arrive between
+  // the emptiness check and the deactivation.
   async updateWarehouse(
     id: string,
     dto: UpdateWarehouseDto,
   ) {
-    await this.findWarehouse(id);
+    return serializableTransaction(this.prisma, async (tx) => {
+      const warehouse = await tx.warehouse.findUnique({
+        where: {
+          id,
+        },
+      });
 
-    return this.prisma.warehouse.update({
+      if (!warehouse) {
+        throw new NotFoundException(
+          'انبار موردنظر پیدا نشد',
+        );
+      }
+
+      if (dto.isActive === false && warehouse.isActive) {
+        await this.assertWarehouseIsEmpty(tx, id);
+      }
+
+      return tx.warehouse.update({
+        where: {
+          id,
+        },
+        data: {
+          ...(dto.name !== undefined
+            ? {
+              name: dto.name.trim(),
+            }
+            : {}),
+
+          ...(dto.isActive !== undefined
+            ? {
+              isActive: dto.isActive,
+            }
+            : {}),
+        },
+      });
+    });
+  }
+
+  // Stock in an inactive warehouse is hidden from sale and cannot be moved.
+  // RELEASED reservations are only history and do not block.
+  private async assertWarehouseIsEmpty(
+    tx: Prisma.TransactionClient,
+    warehouseId: string,
+  ) {
+    const stocked = await tx.inventory.findFirst({
       where: {
-        id,
+        warehouseId,
+        OR: [
+          { quantityOnHand: { not: 0 } },
+          { quantityReserved: { not: 0 } },
+        ],
       },
-      data: {
-        ...(dto.name !== undefined
-          ? {
-            name: dto.name.trim(),
-          }
-          : {}),
-
-        ...(dto.isActive !== undefined
-          ? {
-            isActive: dto.isActive,
-          }
-          : {}),
+      select: {
+        id: true,
       },
     });
+
+    if (stocked) {
+      throw new ConflictException(
+        'امکان غیرفعال‌سازی انبار دارای موجودی وجود ندارد.',
+      );
+    }
+
+    const reservation = await tx.inventoryReservation.findFirst({
+      where: {
+        status: 'ACTIVE',
+        inventory: {
+          is: {
+            warehouseId,
+          },
+        },
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (reservation) {
+      throw new ConflictException(
+        'امکان غیرفعال‌سازی انبار دارای رزرو فعال وجود ندارد.',
+      );
+    }
   }
 
   // =========================================
@@ -578,64 +668,73 @@ export class WarehouseService {
     dto: CreateStockMovementDto,
     user: AuthenticatedUser,
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      await this.validateWarehouse(
-        tx,
-        dto.warehouseId,
-      );
+    return runOnce(
+      this.prisma,
+      {
+        userId: user.id,
+        key: dto.idempotencyKey,
+        type: 'STOCK_IN',
+        payload: movementPayload(dto),
+      },
+      async (tx) => {
+        await this.validateWarehouse(
+          tx,
+          dto.warehouseId,
+        );
 
-      await this.validateVariant(
-        tx,
-        dto.variantId,
-      );
+        await this.validateVariant(
+          tx,
+          dto.variantId,
+        );
 
-      const inventory = await tx.inventory.upsert({
-        where: {
-          variantId_warehouseId: {
+        const inventory = await tx.inventory.upsert({
+          where: {
+            variantId_warehouseId: {
+              variantId: dto.variantId,
+              warehouseId: dto.warehouseId,
+            },
+          },
+          create: {
             variantId: dto.variantId,
             warehouseId: dto.warehouseId,
+            quantityOnHand: dto.quantity,
+            quantityReserved: 0,
+            reorderPoint: 0,
           },
-        },
-        create: {
-          variantId: dto.variantId,
-          warehouseId: dto.warehouseId,
-          quantityOnHand: dto.quantity,
-          quantityReserved: 0,
-          reorderPoint: 0,
-        },
-        update: {
-          quantityOnHand: {
-            increment: dto.quantity,
+          update: {
+            quantityOnHand: {
+              increment: dto.quantity,
+            },
           },
-        },
-      });
+        });
 
-      const movement = await tx.stockMovement.create({
-        data: {
-          variantId: dto.variantId,
-          warehouseId: dto.warehouseId,
-          userId: user.id,
-          movementType: 'IN',
-          quantityDelta: dto.quantity,
-          reason: dto.reason,
-          referenceType: dto.referenceType,
-          referenceId: dto.referenceId,
-        },
-      });
+        const movement = await tx.stockMovement.create({
+          data: {
+            variantId: dto.variantId,
+            warehouseId: dto.warehouseId,
+            userId: user.id,
+            movementType: 'IN',
+            quantityDelta: dto.quantity,
+            reason: dto.reason,
+            referenceType: dto.referenceType,
+            referenceId: dto.referenceId,
+          },
+        });
 
-      return {
-        message: 'ورود موجودی با موفقیت ثبت شد',
-        inventory: {
-          ...inventory,
-          quantityAvailable: Math.max(
-            0,
-            inventory.quantityOnHand -
-            inventory.quantityReserved,
-          ),
-        },
-        movement,
-      };
-    });
+        return {
+          message: 'ورود موجودی با موفقیت ثبت شد',
+          inventory: {
+            ...inventory,
+            quantityAvailable: Math.max(
+              0,
+              inventory.quantityOnHand -
+              inventory.quantityReserved,
+            ),
+          },
+          movement,
+        };
+      },
+    );
   }
 
   // =========================================
@@ -647,7 +746,14 @@ export class WarehouseService {
     dto: CreateStockMovementDto,
     user: AuthenticatedUser,
   ) {
-    return this.prisma.$transaction(
+    return runOnce(
+      this.prisma,
+      {
+        userId: user.id,
+        key: dto.idempotencyKey,
+        type: 'STOCK_OUT',
+        payload: movementPayload(dto),
+      },
       async (tx) => {
         await this.validateWarehouse(
           tx,
@@ -744,9 +850,6 @@ export class WarehouseService {
           movement,
         };
       },
-      {
-        isolationLevel: 'Serializable',
-      },
     );
   }
 
@@ -759,17 +862,25 @@ export class WarehouseService {
     dto: TransferStockDto,
     user: AuthenticatedUser,
   ) {
+    // SQL Server ignores letter case in identifiers, so this must too
     if (
-      dto.sourceWarehouseId ===
-      dto.destinationWarehouseId
+      dto.sourceWarehouseId.toLowerCase() ===
+      dto.destinationWarehouseId.toLowerCase()
     ) {
       throw new BadRequestException(
         'انبار مبدأ و مقصد نمی‌توانند یکسان باشند',
       );
     }
 
-    return this.prisma.$transaction(
-      async (tx) => {
+    return runOnce(
+      this.prisma,
+      {
+        userId: user.id,
+        key: dto.idempotencyKey,
+        type: 'TRANSFER',
+        payload: transferPayload(dto),
+      },
+      async (tx, operationId) => {
         await this.validateWarehouse(
           tx,
           dto.sourceWarehouseId,
@@ -865,29 +976,35 @@ export class WarehouseService {
           },
         });
 
-        const movements = await Promise.all([
-          tx.stockMovement.create({
-            data: {
-              variantId: dto.variantId,
-              warehouseId: dto.sourceWarehouseId,
-              userId: user.id,
-              movementType: 'TRANSFER_OUT',
-              quantityDelta: -dto.quantity,
-              reason: dto.reason,
-            },
-          }),
+        const outgoing = await tx.stockMovement.create({
+          data: {
+            variantId: dto.variantId,
+            warehouseId: dto.sourceWarehouseId,
+            userId: user.id,
+            movementType: 'TRANSFER_OUT',
+            quantityDelta: -dto.quantity,
+            reason: dto.reason,
+            // Links the two sides of one transfer
+            referenceType: 'TRANSFER',
+            referenceId: operationId,
+          },
+        });
 
-          tx.stockMovement.create({
-            data: {
-              variantId: dto.variantId,
-              warehouseId: dto.destinationWarehouseId,
-              userId: user.id,
-              movementType: 'TRANSFER_IN',
-              quantityDelta: dto.quantity,
-              reason: dto.reason,
-            },
-          }),
-        ]);
+        const incoming = await tx.stockMovement.create({
+          data: {
+            variantId: dto.variantId,
+            warehouseId: dto.destinationWarehouseId,
+            userId: user.id,
+            movementType: 'TRANSFER_IN',
+            quantityDelta: dto.quantity,
+            reason: dto.reason,
+            // Links the two sides of one transfer
+            referenceType: 'TRANSFER',
+            referenceId: operationId,
+          },
+        });
+
+        const movements = [outgoing, incoming];
 
         return {
           message: 'انتقال موجودی با موفقیت ثبت شد',
@@ -913,12 +1030,20 @@ export class WarehouseService {
           movements,
         };
       },
-      {
-        isolationLevel: 'Serializable',
-      },
     );
   }
 
+
+  // =========================================
+  // Cancel an operation whose result the client does not know
+  // =========================================
+
+  async cancelOperation(
+    dto: CancelOperationDto,
+    user: AuthenticatedUser,
+  ) {
+    return cancelKey(this.prisma, user.id, dto.idempotencyKey);
+  }
 
   // =========================================
   // Stock Movement History
