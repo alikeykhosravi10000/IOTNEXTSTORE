@@ -10,6 +10,10 @@ import {
 } from 'class-validator';
 
 export class CreateStockMovementDto {
+  // One per user action; the same value again means "the same action"
+  @IsUUID()
+  idempotencyKey!: string;
+
   @IsUUID()
   variantId!: string;
 
