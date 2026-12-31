@@ -1,6 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import PendingOperationNotice from "@/components/admin/warehouse/PendingOperationNotice";
+import {
+  createWarehouseSender,
+  type PendingOperation,
+} from "@/lib/warehouse-operation";
 import ProductVariantPicker from "./ProductVariantPicker";
 
 type Warehouse = {
@@ -56,6 +61,13 @@ export default function StockOperationForm({ mode }: Props) {
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [loadingWarehouses, setLoadingWarehouses] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [send] = useState(() => createWarehouseSender());
+  const [pending, setPending] = useState<PendingOperation | null>(null);
+
+  // IndexedDB is only there after the page has mounted
+  useEffect(() => {
+    void send.pending().then(setPending);
+  }, [send]);
 
   const [form, setForm] = useState<FormState>(INITIAL_FORM);
 
@@ -134,8 +146,87 @@ export default function StockOperationForm({ mode }: Props) {
     }));
   }
 
+  async function discardPending() {
+    if (send.isBusy() || !pending) return;
+
+    const confirmed = window.confirm(
+      "این عملیات لغو شود؟ اگر قبلاً ثبت شده باشد لغو نمی‌شود و به شما اعلام می‌شود.",
+    );
+
+    if (!confirmed) return;
+
+    setError("");
+    setSuccess("");
+    setResult(null);
+    setSubmitting(true);
+
+    try {
+      const answer = await send.discard(pending.idempotencyKey);
+
+      if (answer?.applied) {
+        setResult(answer.result);
+        setSuccess("این عملیات قبلاً ثبت شده بود و لغو نشد.");
+        setForm((previous) => ({
+          ...previous,
+          variantId: "",
+          quantity: "1",
+          reason: "",
+          referenceId: "",
+        }));
+      } else if (answer) {
+        setSuccess("عملیات لغو شد و دیگر اعمال نمی‌شود.");
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "لغو عملیات ناموفق بود.",
+      );
+    } finally {
+      setPending(await send.pending());
+      setSubmitting(false);
+    }
+  }
+
+  async function resendPending() {
+    if (send.isBusy() || !pending) return;
+
+    setError("");
+    setSuccess("");
+    setResult(null);
+    setSubmitting(true);
+
+    try {
+      const sent = await send.resume(pending.idempotencyKey);
+
+      if (sent) {
+        setResult(sent.data);
+        setSuccess("نتیجه عملیات قبلی مشخص شد: ثبت شده است.");
+        // So that the next click does not start the same action again
+        setForm((previous) => ({
+          ...previous,
+          variantId: "",
+          quantity: "1",
+          reason: "",
+          referenceId: "",
+        }));
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "ثبت عملیات با خطا مواجه شد.",
+      );
+    } finally {
+      setPending(await send.pending());
+      setSubmitting(false);
+    }
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
+    if (send.isBusy()) return;
 
     setError("");
     setSuccess("");
@@ -199,15 +290,12 @@ export default function StockOperationForm({ mode }: Props) {
           : {}),
       };
 
-      const response = await fetch(`/api/admin/warehouse/${mode}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-      });
+      const sent = await send(mode, body);
 
-      const data = await parseResponse(response);
+      // A second click while the first request is running
+      if (!sent) return;
+
+      const { data } = sent;
 
       setResult(data);
       setSuccess(
@@ -230,6 +318,7 @@ export default function StockOperationForm({ mode }: Props) {
           : "ثبت عملیات با خطا مواجه شد.",
       );
     } finally {
+      setPending(await send.pending());
       setSubmitting(false);
     }
   }
@@ -266,6 +355,16 @@ export default function StockOperationForm({ mode }: Props) {
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-300">
             {success}
           </div>
+        )}
+
+        {pending && (
+          <PendingOperationNotice
+            action={pending}
+            warehouses={warehouses}
+            disabled={submitting}
+            onResend={() => void resendPending()}
+            onDiscard={() => void discardPending()}
+          />
         )}
 
         <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5 sm:p-7">
