@@ -363,6 +363,21 @@ model StockMovement {
   @@index([variantId, createdAt])
   @@index([warehouseId, createdAt])
 }
+
+// One row per successful stock in, stock out or transfer, written in the same
+// transaction. A repeated request gets the stored response back.
+model WarehouseOperation {
+  id             String   @id @default(uuid()) @db.UniqueIdentifier
+  userId         String   @db.UniqueIdentifier
+  idempotencyKey String   @db.NVarChar(36)
+  operationType  String   @db.NVarChar(20)
+  requestHash    String   @db.NVarChar(64)
+  response       String   @db.NVarChar(Max)
+  createdAt      DateTime @default(now()) @db.DateTime2
+
+  // The key alone: whoever sends or cancels it, it is one action
+  @@unique([idempotencyKey])
+}
 // CART
 // ==========================================
 
